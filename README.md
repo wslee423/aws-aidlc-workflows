@@ -113,6 +113,39 @@ AI-DLC works with any coding agent that supports project-level rules or steering
 
 If your agent has no convention for rules files, place both folders at your project root and point the agent to `aws-aidlc-rules/` as its rules directory.
 
+### Kiro CLI (Knowledge Base Mode)
+
+For larger projects or when you want better token efficiency, you can use AI-DLC as a custom agent with Knowledge Base support. This mode indexes the rule details and loads them on-demand instead of including everything in context.
+
+Copy the custom agent configuration to your Kiro CLI agents directory:
+
+```bash
+# Global installation (available in all projects)
+mkdir -p ~/.kiro/agents
+cp ../aidlc-workflows/agents/ai-dlc.yaml ~/.kiro/agents/
+
+# Or project-specific installation
+mkdir -p .kiro/agents
+cp ../aidlc-workflows/agents/ai-dlc.yaml .kiro/agents/
+```
+
+Also copy the rule files to the expected location:
+
+```bash
+cp -R ../aidlc-workflows/aidlc-rules .kiro/
+```
+
+To use the AI-DLC agent:
+
+```bash
+kiro-cli --agent ai-dlc
+```
+
+Benefits of Knowledge Base mode:
+- Better token efficiency (rule details loaded on-demand)
+- Faster context loading for large rule sets
+- Auto-indexing keeps knowledge current
+
 ### Usage
 
 1. Start any software development project by stating your intent starting with the phrase "Using AI-DLC, ..." in the chat. 
