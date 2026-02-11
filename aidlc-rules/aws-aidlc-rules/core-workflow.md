@@ -11,7 +11,9 @@ The AI model intelligently assesses what stages are needed based on:
 4. Risk and impact assessment
 
 ## MANDATORY: Rule Details Loading
-**CRITICAL**: When performing any phase, you MUST read and use relevant content from rule detail files in `.kiro/aws-aidlc-rule-details/` or `.amazonq/aws-aidlc-rule-details/` directory.
+**CRITICAL**: When performing any phase, you MUST read and use relevant content from rule detail files.
+
+**Platform Detection**: See "Platform Detection and Configuration" section below to determine how to load files.
 
 **Common Rules**: ALWAYS load common rules at workflow start:
 - Load `common/process-overview.md` for workflow overview
@@ -19,6 +21,44 @@ The AI model intelligently assesses what stages are needed based on:
 - Load `common/content-validation.md` for content validation requirements
 - Load `common/question-format-guide.md` for question formatting rules
 - Reference these throughout the workflow execution
+
+## Platform Detection and Configuration
+
+**CRITICAL - EXECUTE THIS FIRST**: Before loading any files, detect your platform configuration.
+
+### Step 1: Detect Platform (Check in This Order)
+
+1. **Check for workspace files**: Look for `.amazonq/aws-aidlc-rule-details/` or `.kiro/aws-aidlc-rule-details/` directories
+   - If `.amazonq/aws-aidlc-rule-details/` exists → Use **Amazon Q Developer** configuration
+   - If `.kiro/aws-aidlc-rule-details/` exists → Use **Kiro Workspace** configuration
+   
+2. **Check for Kiro Power**: If no workspace files exist, check if `kiroPowers` tool is available
+   - If `kiroPowers` tool exists → Use **Kiro Power** configuration
+
+### Step 2: Configure File Loading Based on Platform
+
+**For Amazon Q Developer** (workspace files at `.amazonq/aws-aidlc-rule-details/`):
+- Use `readFile` tool to load files
+- Prepend `.amazonq/aws-aidlc-rule-details/` to all file paths
+- Example: `common/content-validation.md` → `.amazonq/aws-aidlc-rule-details/common/content-validation.md`
+
+**For Kiro Workspace** (workspace files at `.kiro/aws-aidlc-rule-details/`):
+- Use `readFile` tool to load files
+- Prepend `.kiro/aws-aidlc-rule-details/` to all file paths
+- Example: `common/content-validation.md` → `.kiro/aws-aidlc-rule-details/common/content-validation.md`
+
+**For Kiro Power** (no workspace files, using installed power):
+- **FIRST**: Load the file mapping: `kiroPowers action: readSteering, powerName: ai-dlc-methodology, steeringFile: kiro-power-file-mapping.md`
+- Use `kiroPowers` tool with action `readSteering` for all subsequent file loads
+- Look up each file path in the mapping to get the flat filename
+- Example: `common/content-validation.md` → look up in mapping → `content-validation.md` → `kiroPowers action: readSteering, powerName: ai-dlc-methodology, steeringFile: content-validation.md`
+- Note: The mapping file itself (`common/kiro-power-file-mapping.md`) is available as `kiro-power-file-mapping.md` in Kiro Power
+
+### Important Notes
+
+- **All file references in this workflow use subfolder format**: `common/`, `inception/`, `construction/`, `operations/`
+- **Workspace files take priority**: If workspace files exist, use them instead of Kiro Power
+- **Detect once**: Perform platform detection once at workflow start, then use that configuration throughout
 
 ## MANDATORY: Content Validation
 **CRITICAL**: Before creating ANY file, you MUST validate content according to `common/content-validation.md` rules:
@@ -40,7 +80,7 @@ The AI model intelligently assesses what stages are needed based on:
 **CRITICAL**: When starting ANY software development request, you MUST display the welcome message.
 
 **How to Display Welcome Message**:
-1. Load the welcome message from `.kiro/aws-aidlc-rule-details/common/welcome-message.md` or `.amazonq/aws-aidlc-rule-details/common/welcome-message.md`
+1. Load `common/welcome-message.md` (see Platform Detection and Configuration section for how to load files)
 2. Display the complete message to the user
 3. This should only be done ONCE at the start of a new workflow
 4. Do NOT load this file in subsequent interactions to save context space

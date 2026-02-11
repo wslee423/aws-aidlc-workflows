@@ -113,6 +113,10 @@ AI-DLC works with any coding agent that supports project-level rules or steering
 
 If your agent has no convention for rules files, place both folders at your project root and point the agent to `aws-aidlc-rules/` as its rules directory.
 
+### Kiro Power (IDE Extension)
+
+For Kiro IDE users, AI-DLC is also available as a Power (IDE extension) that can be installed globally or per-project. See the [Kiro Power installation guide](./aidlc-kiro-power/README.md) for detailed instructions.
+
 ### Usage
 
 1. Start any software development project by stating your intent starting with the phrase "Using AI-DLC, ..." in the chat. 
