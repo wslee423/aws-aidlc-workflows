@@ -16,12 +16,57 @@ import yaml
 from shared.io import atomic_yaml_dump
 from strands.multiagent import Swarm
 
+from strands import tool as strands_tool
+
 from aidlc_runner.agents.executor import create_executor
-from aidlc_runner.agents.simulator import create_simulator
+from aidlc_runner.agents.simulator import build_simulator_system_prompt
 from aidlc_runner.config import AidlcConfig, RunnerConfig
 from aidlc_runner.metrics import MetricsCollector
 from aidlc_runner.post_run import run_post_evaluation
 from aidlc_runner.progress import AgentProgressHandler, SwarmProgressHook
+
+
+def _make_simulator_tool(
+    run_folder: Path,
+    vision_content: str,
+    model_id: str,
+    aws_profile: str | None,
+    aws_region: str | None,
+    tech_env_content: str | None = None,
+    openapi_content: str | None = None,
+):
+    """Create a Strands @tool that delegates to HumanSimulator.
+
+    Returns (tool, simulator) so the caller can harvest accumulated_usage
+    after the swarm completes and record it separately in MetricsCollector,
+    keeping executor and simulator token counts in distinct buckets.
+    """
+    import sys as _sys
+    _CLI_HARNESS = Path(__file__).resolve().parents[4] / "cli-harness" / "src"
+    if str(_CLI_HARNESS) not in _sys.path:
+        _sys.path.insert(0, str(_CLI_HARNESS))
+    from cli_harness.simulator import HumanSimulator  # noqa: E402
+
+    simulator = HumanSimulator.from_adapter_config(
+        run_folder=run_folder,
+        vision_content=vision_content,
+        tech_env_content=tech_env_content,
+        openapi_content=openapi_content,
+        aws_profile=aws_profile,
+        aws_region=aws_region,
+        model=model_id,
+    )
+
+    @strands_tool
+    def handoff_to_simulator(message: str) -> str:
+        """Hand off to the Human Simulator for answers, approvals, or reviews.
+
+        Args:
+            message: Message describing what input is needed and which file to read.
+        """
+        return simulator.respond(message)
+
+    return handoff_to_simulator, simulator
 
 _SLUG_MAX_LEN = 80
 
@@ -45,34 +90,41 @@ _SENTINEL_NAME = ".last_run_folder"
 
 
 def create_run_folder(output_dir: str | Path, config: RunnerConfig) -> Path:
-    """Create a timestamped run folder named after the rules source.
+    """Create or use the specified run folder.
 
-    Format: {ISO8601_compact}-{rules_slug}
-    Example: 20260224T214917-aidlc-workflows_v0.1.0
+    Two modes:
+    1. If output_dir itself looks like a timestamped folder (name starts with
+       a digit and contains "T"), use it directly — the orchestrator pre-allocated
+       the exact path for deterministic, parallel-safe execution.
+    2. Otherwise treat output_dir as a parent and create a timestamped subfolder.
+       Format: {ISO8601_compact}-{rules_slug}
+       Example: 20260224T214917-aidlc-workflows_v0.1.0
 
-    Also writes a sentinel file (``{output_dir}/.last_run_folder``) containing
-    the absolute path of the new run folder so that parent orchestrators can
-    discover the folder without racy before/after directory listing.
+    Also writes a sentinel file (``{output_dir.parent}/.last_run_folder``) in
+    Mode 2 so legacy orchestrators can discover the folder.
 
     Returns:
         Path to the created run folder.
     """
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    slug = _rules_slug(config.aidlc)
-    folder_name = f"{timestamp}-{slug}"
-    run_folder = output_dir / folder_name
+    folder_name = output_dir.name
+    if folder_name and folder_name[0].isdigit() and "T" in folder_name:
+        # Mode 1: orchestrator specified exact folder name
+        run_folder = output_dir
+    else:
+        # Mode 2: generate a timestamped subfolder
+        output_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        slug = _rules_slug(config.aidlc)
+        run_folder = output_dir / f"{timestamp}-{slug}"
+        # Write sentinel for legacy orchestrator discovery
+        sentinel = output_dir / _SENTINEL_NAME
+        sentinel.write_text(str(run_folder.resolve()), encoding="utf-8")
 
-    run_folder.mkdir()
-    (run_folder / "aidlc-docs" / "inception").mkdir(parents=True)
-    (run_folder / "aidlc-docs" / "construction").mkdir(parents=True)
-    (run_folder / "workspace").mkdir()
-
-    # Write sentinel for orchestrator discovery (atomic via os.replace)
-    sentinel = output_dir / _SENTINEL_NAME
-    sentinel.write_text(str(run_folder.resolve()), encoding="utf-8")
+    (run_folder / "aidlc-docs" / "inception").mkdir(parents=True, exist_ok=True)
+    (run_folder / "aidlc-docs" / "construction").mkdir(parents=True, exist_ok=True)
+    (run_folder / "workspace").mkdir(exist_ok=True)
 
     return run_folder
 
@@ -172,13 +224,21 @@ def write_run_meta(
     atomic_yaml_dump(meta, run_folder / "run-meta.yaml")
 
 
-def run(config: RunnerConfig, vision_path: Path, tech_env_path: Path | None = None) -> None:
+def run(
+    config: RunnerConfig,
+    vision_path: Path,
+    tech_env_path: Path | None = None,
+    openapi_path: Path | None = None,
+) -> None:
     """Execute a full AIDLC workflow run.
 
     Args:
         config: Fully resolved runner configuration.
         vision_path: Path to the vision/constraints markdown file.
         tech_env_path: Optional path to the technical environment markdown file.
+        openapi_path: Optional path to the OpenAPI spec — injected into the
+            simulator's system prompt so it can validate the API contract
+            during design reviews and code review handoffs.
     """
     # 1. Create run folder
     run_folder = create_run_folder(config.runs.output_dir, config)
@@ -194,6 +254,11 @@ def run(config: RunnerConfig, vision_path: Path, tech_env_path: Path | None = No
         tech_env_content = tech_env_path.read_text(encoding="utf-8")
         (run_folder / "tech-env.md").write_text(tech_env_content, encoding="utf-8")
 
+    # 2c. Read OpenAPI spec if provided (not copied to run folder — used for simulator prompt only)
+    openapi_content: str | None = None
+    if openapi_path is not None and openapi_path.is_file():
+        openapi_content = openapi_path.read_text(encoding="utf-8")
+
     # 3. Set up AIDLC rules
     print("Setting up AIDLC rules...")
     rules_dir = setup_rules(run_folder, config)
@@ -202,11 +267,25 @@ def run(config: RunnerConfig, vision_path: Path, tech_env_path: Path | None = No
     # 4. Write run metadata
     write_run_meta(run_folder, config, vision_path, tech_env_path=tech_env_path)
 
-    # 5. Create metrics collector and agents with progress handlers
+    # 5. Create metrics collector and executor with progress handler
     print("Creating agents...")
     collector = MetricsCollector(config)
     executor_handler = AgentProgressHandler("executor", collector=collector)
-    simulator_handler = AgentProgressHandler("simulator", collector=collector)
+
+    # Build the HumanSimulator tool — same implementation as kiro-cli and
+    # claude-code-sdk, backed by build_simulator_system_prompt().
+    # The simulator instance is kept so we can harvest its token usage after
+    # the swarm completes and inject it into MetricsCollector as a separate
+    # "simulator" bucket — keeping executor and simulator tokens distinct.
+    simulator_tool, simulator_instance = _make_simulator_tool(
+        run_folder=run_folder,
+        vision_content=vision_content,
+        model_id=config.models.simulator.model_id,
+        aws_profile=config.aws.profile,
+        aws_region=config.aws.region,
+        tech_env_content=tech_env_content,
+        openapi_content=openapi_content,
+    )
 
     executor = create_executor(
         run_folder=run_folder,
@@ -216,19 +295,11 @@ def run(config: RunnerConfig, vision_path: Path, tech_env_path: Path | None = No
         aws_region=config.aws.region,
         callback_handler=executor_handler,
         execution_config=config.execution,
-    )
-    simulator = create_simulator(
-        run_folder=run_folder,
-        vision_content=vision_content,
-        model_config=config.models.simulator,
-        aws_profile=config.aws.profile,
-        aws_region=config.aws.region,
-        callback_handler=simulator_handler,
-        tech_env_content=tech_env_content,
+        simulator_tool=simulator_tool,
     )
 
-    # 6. Create and run the Swarm
-    print("Starting AIDLC workflow swarm...")
+    # 6. Run the executor (single-agent; simulator is a tool call)
+    print("Starting AIDLC workflow executor...")
     initial_prompt = (
         "Begin the AIDLC workflow and execute it TO COMPLETION through ALL phases. "
         "The project vision is available at vision.md in the run folder. "
@@ -250,14 +321,12 @@ def run(config: RunnerConfig, vision_path: Path, tech_env_path: Path | None = No
     )
 
     swarm = Swarm(
-        [executor, simulator],
+        [executor],
         entry_point=executor,
         max_handoffs=config.swarm.max_handoffs,
         max_iterations=config.swarm.max_iterations,
         execution_timeout=config.swarm.execution_timeout,
         node_timeout=config.swarm.node_timeout,
-        repetitive_handoff_detection_window=5,
-        repetitive_handoff_min_unique_agents=2,
     )
 
     # Register progress hook for node-level events
@@ -271,7 +340,11 @@ def run(config: RunnerConfig, vision_path: Path, tech_env_path: Path | None = No
     print(f"Execution time: {result.execution_time}ms")
     print(f"Total handoffs: {len(result.node_history)}")
 
-    # 8. Write run metrics
+    # 8. Record simulator token usage separately so metrics keep executor
+    # and simulator buckets distinct (simulator runs outside the Strands swarm).
+    collector.record_simulator_usage(simulator_instance.accumulated_usage)
+
+    # 9. Write run metrics
     metrics_path = collector.write(result, run_folder)
     print(f"Metrics written to: {metrics_path}")
 

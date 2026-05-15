@@ -20,6 +20,19 @@ from pathlib import Path
 from cli_harness.adapter import AdapterConfig, AdapterResult, CLIAdapter
 from cli_harness.normalizer import normalize_output
 from cli_harness.prompt_template import render_prompt
+from cli_harness.simulator import HumanSimulator
+
+import sys as _sys
+_EXEC_SRC = Path(__file__).resolve().parents[6] / "execution" / "src"
+if str(_EXEC_SRC) not in _sys.path:
+    _sys.path.insert(0, str(_EXEC_SRC))
+from aidlc_runner.post_run import run_post_evaluation  # noqa: E402
+from aidlc_runner.config import ExecutionConfig, SandboxConfig, RunnerConfig  # noqa: E402
+
+_SHARED_SRC = Path(__file__).resolve().parents[6] / "shared" / "src"
+if str(_SHARED_SRC) not in _sys.path:
+    _sys.path.insert(0, str(_SHARED_SRC))
+from shared.sandbox import _get_container_cli  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -110,95 +123,188 @@ class KiroCLIAdapter(CLIAdapter):
             )
             _log(f"Injected AIDLC rules ({len(rules_content)} chars)")
 
-            # Build the prompt
-            prompt = config.prompt_template or render_prompt()
+            # Build executor prompt — instructs kiro to pause at review gates
+            # so the human simulator can respond rather than self-approving.
+            prompt = config.prompt_template or render_prompt(
+                openapi_content=config.openapi_content,
+                with_simulator=True,
+            )
 
-            # Base command flags
-            base_flags = [
-                "--no-interactive",
-                "--trust-all-tools",
-            ]
+            # Retrieve the pre-built HumanSimulator injected by the orchestrator.
+            # All document context (vision, tech_env, openapi) is already embedded.
+            simulator = config.simulator
+            if simulator is None:
+                raise RuntimeError(
+                    "kiro-cli adapter requires a HumanSimulator — "
+                    "ensure --simulator-model is set or models.simulator.model_id is in config.yaml"
+                )
+            _log(f"Simulator model: {simulator._model}")
+
+            # Per-stage gate approach using kiro's --no-interactive + --resume.
+            #
+            # Each stage produces a sentinel file. We run kiro to that sentinel,
+            # have the simulator review the output, then resume with feedback.
+            # Stages map to the AIDLC workflow as tracked in aidlc-state.md.
+            #
+            # Gate schedule (sentinel → simulator focus):
+            #   1. requirements.md    → answer verification questions, approve requirements
+            #   2. execution-plan.md  → approve workflow plan and application design
+            #   3. code-gen-plan      → approve code generation plan before code is written
+            #   4. build-and-test-summary → review final output
+            base_flags = ["--no-interactive", "--trust-all-tools"]
             if config.model:
                 base_flags += ["--model", config.model]
 
-            # Run kiro-cli in a loop to handle AIDLC review gates.
-            # The workflow pauses at gates (e.g. "Approve & Continue").
-            # With --no-interactive, kiro-cli exits at each gate.
-            # We resume the session with an approval message each time.
             log_path = config.output_dir / "kiro-session.log"
             _log(f"Session log: {log_path}")
 
-            turn = 0
-            max_turns = 20  # safety limit
+            gate_count = 0
             total_rc = 0
 
-            with open(log_path, "w", encoding="utf-8") as log_file:
-                while turn < max_turns:
-                    turn += 1
+            def _run_kiro_stage(stage_prompt: str, stage_name: str, is_first: bool) -> tuple[str, int]:
+                """Run one kiro stage segment and return (output, exit_code)."""
+                cmd = [_KIRO_CLI, "chat"] + base_flags
+                if is_first:
+                    cmd.append(stage_prompt)
+                else:
+                    cmd += ["--resume", stage_prompt]
 
-                    if turn == 1:
-                        cmd = [_KIRO_CLI, "chat"] + base_flags + [prompt]
-                        _log(f"Turn {turn}: initial prompt ({len(prompt)} chars)")
-                    else:
-                        approval = "Approve & Continue. Proceed to the next phase."
-                        cmd = [_KIRO_CLI, "chat"] + base_flags + ["--resume", approval]
-                        _log(f"Turn {turn}: resuming with approval")
+                _log(f"{stage_name}: launching kiro ({len(stage_prompt)} chars)")
 
-                    log_file.write(f"\n{'='*60}\n")
-                    log_file.write(f"TURN {turn}\n")
-                    log_file.write(f"{'='*60}\n")
-                    log_file.flush()
+                # nosemgrep: dangerous-subprocess-use-audit
+                proc = subprocess.Popen(  # nosec B603
+                    cmd,
+                    cwd=str(workspace),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
 
-                    # nosec B603 - Executing user's Kiro CLI with validated configuration
-                    # nosemgrep: dangerous-subprocess-use-audit
-                    process = subprocess.Popen(
-                        cmd,
-                        cwd=str(workspace),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        bufsize=1,
-                    )
+                output_lines: list[str] = []
+                last_printed = [""]
+                line_buf = [""]
 
-                    for line in process.stdout:
-                        log_file.write(_strip_ansi(line))
-                        log_file.flush()
+                _SKIP = ("⠀","⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏",
+                         "⣴","⣿","⠿","╭","╰","│","▸ Credits:","Credits:",
+                         "Model:","Plan:","All tools are","Agents can",
+                         "Learn more","https://","Did you know","Jump into",
+                         "Use /","38;","5;","[0m","[1m")
+
+                def _print_line(line: str) -> None:
+                    s = line.strip()
+                    if not s or len(s) < 8:
+                        return
+                    if any(s.startswith(p) for p in _SKIP):
+                        return
+                    if s == last_printed[0]:
+                        return
+                    last_printed[0] = s
+                    print(f"  [kiro] {s}", file=sys.stderr, flush=True)
+
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n{'='*60}\n{stage_name.upper()}\n{'='*60}\n")
+                    lf.flush()
+                    while True:
+                        chunk = proc.stdout.read(4096)
+                        if not chunk:
+                            break
+                        text = chunk.decode("utf-8", errors="replace")
+                        clean = _strip_ansi(text)
+                        lf.write(clean)
+                        lf.flush()
+                        output_lines.append(clean)
+                        for ch in clean:
+                            if ch == "\n":
+                                _print_line(line_buf[0])
+                                line_buf[0] = ""
+                            else:
+                                line_buf[0] += ch
                         if self.verbose:
-                            sys.stderr.write(line)
+                            sys.stderr.write(text)
                             sys.stderr.flush()
 
-                    remaining = config.timeout_seconds - (time.monotonic() - start_time)
-                    if remaining <= 0:
-                        process.kill()
-                        _log(f"Timeout reached at turn {turn}")
-                        break
-                    process.wait(timeout=max(remaining, 10))
-                    total_rc = process.returncode
+                proc.wait()
+                return "".join(output_lines), proc.returncode
 
-                    _log(f"Turn {turn} exited with code {process.returncode}")
+            def _sim_review(sentinel_glob: str, focus: str) -> str:
+                """Run simulator review after a stage completes."""
+                nonlocal gate_count
+                gate_count += 1
+                _log(f"Gate #{gate_count}: simulator reviewing ({focus})...")
+                response = simulator.respond(
+                    f"The AIDLC executor has just completed: {focus}.\n\n"
+                    f"Please read the relevant files in aidlc-docs/ ({sentinel_glob}) "
+                    f"and any supporting documents. "
+                    f"Answer any open questions, approve or request changes, "
+                    f"and give clear direction for the next stage. Be concise."
+                )
+                _log(f"Gate #{gate_count}: simulator responded ({len(response)} chars)")
+                return response
 
-                    # Check if aidlc-docs looks complete (has construction phase files)
-                    aidlc_docs_dir = workspace / "aidlc-docs"
-                    if aidlc_docs_dir.is_dir():
-                        has_construction = any(
-                            (aidlc_docs_dir / "construction").rglob("*.md")
-                        ) if (aidlc_docs_dir / "construction").is_dir() else False
-                        file_count = sum(1 for _ in aidlc_docs_dir.rglob("*") if _.is_file())
-                        _log(f"  aidlc-docs: {file_count} files, construction={'yes' if has_construction else 'no'}")
+            # ── Stage 1: Requirements Analysis ───────────────────────────────
+            _log("Stage 1: Requirements Analysis...")
+            _, rc = _run_kiro_stage(
+                prompt + (
+                    "\n\nIMPORTANT: Execute ONLY these stages in order: "
+                    "Workspace Detection, Requirements Analysis. "
+                    "Stop after writing aidlc-docs/inception/requirements/requirements.md "
+                    "and aidlc-docs/inception/requirements/requirement-verification-questions.md. "
+                    "Do NOT proceed further. End your response when these files are written."
+                ),
+                "stage-1-requirements",
+                is_first=True,
+            )
+            feedback = _sim_review(
+                "inception/requirements/*.md",
+                "Requirements Analysis — requirements.md and requirement-verification-questions.md",
+            )
 
-                        if has_construction:
-                            _log("Construction phase detected — workflow complete")
-                            break
-                    else:
-                        _log("  aidlc-docs/ not yet created")
+            # ── Stage 2: Workflow Planning + Application Design ───────────────
+            _log("Stage 2: Workflow Planning + Application Design...")
+            _, rc = _run_kiro_stage(
+                f"Human reviewer feedback on requirements:\n\n{feedback}\n\n"
+                "Now execute: Workflow Planning, then Application Design. "
+                "Stop after writing aidlc-docs/inception/plans/execution-plan.md "
+                "and all application-design artifacts (components.md, component-methods.md, "
+                "component-dependency.md, services.md). "
+                "Do NOT proceed to Construction.",
+                "stage-2-design",
+                is_first=False,
+            )
+            feedback = _sim_review(
+                "inception/plans/*.md, inception/application-design/*.md",
+                "Workflow Planning and Application Design",
+            )
 
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= config.timeout_seconds:
-                        _log("Timeout reached")
-                        break
+            # ── Stage 3: Code Generation Plan ────────────────────────────────
+            _log("Stage 3: Code Generation Plan...")
+            _, rc = _run_kiro_stage(
+                f"Human reviewer feedback on design:\n\n{feedback}\n\n"
+                "Now execute the Code Generation PLAN only — write the detailed code generation plan "
+                "in aidlc-docs/construction/plans/ with exact file paths and implementation steps. "
+                "Do NOT write any application code yet. Stop after the plan document is complete.",
+                "stage-3-codegen-plan",
+                is_first=False,
+            )
+            feedback = _sim_review(
+                "construction/plans/*.md",
+                "Code Generation Plan",
+            )
+
+            # ── Stage 4: Code Generation + Build and Test ─────────────────────
+            _log("Stage 4: Code Generation + Build and Test...")
+            _, rc = _run_kiro_stage(
+                f"Human reviewer has approved the code generation plan:\n\n{feedback}\n\n"
+                "Now execute: generate ALL application code per the plan, then run Build and Test. "
+                "Install dependencies, run tests, fix failures, and write the build-and-test-summary.md. "
+                "Complete the full Construction phase.",
+                "stage-4-construction",
+                is_first=False,
+            )
+            total_rc = rc
+            _log(f"Stage 4 complete (exit {rc})")
 
             elapsed_seconds = time.monotonic() - start_time
-            _log(f"Completed {turn} turn(s) in {elapsed_seconds:.0f}s")
+            _log(f"Completed in {elapsed_seconds:.0f}s ({gate_count} simulator gate(s))")
 
             # List workspace contents for debugging
             _log("Workspace contents:")
@@ -223,10 +329,25 @@ class KiroCLIAdapter(CLIAdapter):
                 adapter_name=self.name,
                 elapsed_seconds=elapsed_seconds,
                 token_usage={
-                    "num_turns": turn,
+                    "num_turns": gate_count,
                     "model": config.model or "",
                 },
             )
+
+            # Stage 2: post-run tests — same logic as the Strands runner
+            _log("Running post-run test evaluation...")
+            sandbox_enabled = _get_container_cli() is not None
+            runner_cfg = RunnerConfig()
+            runner_cfg.execution = ExecutionConfig(
+                post_run_tests=True,
+                post_run_timeout=300,
+                sandbox=SandboxConfig(enabled=sandbox_enabled),
+            )
+            test_results_path = run_post_evaluation(config.output_dir, runner_cfg)
+            if test_results_path:
+                _log(f"Test results: {test_results_path}")
+            else:
+                _log("No testable project detected — post-run tests skipped.")
 
             has_docs = dst_docs.is_dir() and any(dst_docs.iterdir())
 
